@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Elve Shot
+Comment=Take and edit screenshots
+Exec=/usr/bin/elve-shot
+Icon=elve-shot
+Terminal=false
+Categories=Utility;
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

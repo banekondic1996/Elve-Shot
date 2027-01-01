@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Bind or unbind the shortcut for the current user.  Usage: <command> add|remove
+Installed as elve-shot-keys (Print) and elve-emoji-picker-keys (Super+.)."""
+import ast, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+from xml.sax.saxutils import quoteattr
+
+ME = Path(sys.argv[0]).name
+APP = "elve-shot" if ME.startswith("elve-shot") else "elve-emoji-picker"
+TITLE, EXE, KDE_KEY, GNOME_KEY, LABWC_KEY, KDE_OWNER = {
+    "elve-shot": ("Elve Shot", "/usr/bin/elve-shot", "Print", "Print", "Print", "org.kde.spectacle.desktop"),
+    "elve-emoji-picker": ("Elve - Emoji Picker", "/usr/bin/elve-emoji-picker", "Meta+.", "<Super>period",
+                          "W-period", "org.kde.plasma.emojier.desktop"),
+}[APP]
+CFG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+def kde(add):
+    if not shutil.which("kwriteconfig6"):
+        return f"Plasma 6 tools not found. In System Settings > Shortcuts bind {KDE_KEY} to {EXE}."
+    def key(desktop, *value):
+        run("kwriteconfig6", "--file", "kglobalshortcutsrc", "--group", "services",
+            "--group", desktop, "--key", "_launch", *value)
+    rc, backup = CFG / "kglobalshortcutsrc", CFG / f"{APP}-kde.backup"
+    if add:
+        if rc.exists() and not backup.exists():
+            shutil.copy(rc, backup)
+        key(KDE_OWNER, "none")
+        key(APP + ".desktop", KDE_KEY)
+    else:
+        key(APP + ".desktop", "--delete")
+        key(KDE_OWNER, "--delete")
+    run("kbuildsycoca6")
+    return "KDE shortcuts updated. Log out and back in to activate them."
+
+def gnome(add):
+    schema = "org.gnome.settings-daemon.plugins.media-keys"
+    path = f"/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/{APP}/"
+    other = (("org.gnome.shell.keybindings", "show-screenshot-ui") if APP == "elve-shot"
+             else ("org.freedesktop.ibus.panel.emoji", "hotkey"))
+    backup = CFG / f"{APP}-gnome.backup"
+    got = run("gsettings", "get", schema, "custom-keybindings")
+    if got.returncode:
+        return "Could not read GNOME settings: " + got.stderr.strip()
+    paths = [p for p in ast.literal_eval(got.stdout.strip().replace("@as ", "")) if p != path]
+    if add:
+        old = run("gsettings", "get", *other)
+        if not old.returncode:
+            if not backup.exists():
+                CFG.mkdir(parents=True, exist_ok=True)
+                backup.write_text(json.dumps(old.stdout.strip()))
+            run("gsettings", "set", *other, "[]")
+        paths.append(path)
+        for name, value in (("name", TITLE), ("command", EXE), ("binding", GNOME_KEY)):
+            run("gsettings", "set", f"{schema}.custom-keybinding:{path}", name, value)
+    elif backup.exists():
+        run("gsettings", "set", *other, json.loads(backup.read_text()))
+        backup.unlink()
+    run("gsettings", "set", schema, "custom-keybindings", str(paths) if paths else "@as []")
+    return "GNOME shortcut " + ("is active." if add else "removed.")
+
+def labwc(add):
+    start, end_mark = f"<!-- {APP} start -->", f"<!-- {APP} end -->"
+    rc = CFG / "labwc" / "rc.xml"
+    if not rc.exists():
+        if not add:
+            return "Nothing to remove."
+        rc.parent.mkdir(parents=True, exist_ok=True)
+        system = Path("/etc/xdg/labwc/rc.xml")
+        if system.exists():
+            shutil.copy(system, rc)
+        else:
+            rc.write_text('<?xml version="1.0"?>\n<labwc_config>\n</labwc_config>\n')
+    original = rc.read_text()
+    backup = rc.with_name(f"rc.xml.before-{APP}")
+    if add and not backup.exists():
+        backup.write_text(original)
+    text = re.sub(r"[ \t]*%s.*?%s\n?" % (start, end_mark), "", original, flags=re.S)
+    if add:
+        block = (f'    {start}\n    <keybind key="{LABWC_KEY}"><action name="Execute" '
+                 f'command={quoteattr(EXE)}/></keybind>\n    {end_mark}\n')
+        clean = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group()), text, flags=re.S)
+        pos = clean.rfind("</keyboard>")
+        if pos >= 0:
+            text = text[:pos] + block + text[pos:]
+        else:  # <default/> keeps labwc's standard bindings
+            pos = max(clean.rfind("</labwc_config>"), clean.rfind("</openbox_config>"))
+            if pos < 0 or re.search(r"<keyboard\s*/>", clean):
+                return f"Could not safely edit {rc}. Add a {LABWC_KEY} keybind for {EXE} by hand."
+            text = text[:pos] + "  <keyboard>\n    <default />\n" + block + "  </keyboard>\n" + text[pos:]
+    rc.write_text(text)
+    run("labwc", "--reconfigure")
+    return f"labwc: updated {rc}"
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("add", "remove"):
+        sys.exit(f"usage: {ME} add|remove")
+    if os.geteuid() == 0:
+        sys.exit("Run this as your normal user, not with sudo.")
+    add = sys.argv[1] == "add"
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+    for names, fn in ((("KDE",), kde), (("GNOME",), gnome), (("LABWC", "WLROOTS"), labwc)):
+        if any(n in desktop for n in names):
+            print(fn(add))
+            return
+    print(f"Unknown desktop '{desktop}'. Bind {KDE_KEY} to {EXE} in your window manager's settings.")
+
+main()
