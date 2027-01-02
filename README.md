@@ -1,4 +1,4 @@
-<img width="945" height="44" alt="image" src="https://github.com/user-attachments/assets/e4e79ac5-1fb7-4f0d-b15d-043caaa6df8a" /># <img src="elve-shot.png" height="48px" width="auto"> **Elve-Shot**
+# <img src="elve-shot.png" height="48px" width="auto"> **Elve-Shot**
 Screenshot app to replace Spectacle. </br>
 **Fading bug needs to be fixed to be usable (next version)** <br>
 Benefits over Spectacle are:
