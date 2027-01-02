@@ -1,8 +1,18 @@
 # <img src="elve-shot.png" height="48px" width="auto"> **Elve-Shot**
-Screenshot app to replace Spectacle </br> </br>
+Screenshot app to replace Spectacle. </br>
+Benefits over Spectacle are:
+<pre>
+-2.2x lower ram usage
+-Editing brush is actually smoothing out the path
+-Nicer UI
+</pre>
+Cons would missing languages and video recording (not planned to have video recording) </br>
+</br>
 **To fix:** <a href='TOFIX.md'>Link</a>
 
-<img width="922" height="720" alt="lsd" src="https://github.com/user-attachments/assets/51cb76dd-12db-4abe-811e-8e2fb1ea4a42" />
+<img width="892" height="761" alt="elve-shot-shot" src="https://github.com/user-attachments/assets/ebcea0af-aec7-4440-a9a6-5d33493e7f72" />
+
+
 
 ## Build and install
 
