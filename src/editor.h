@@ -28,6 +28,7 @@ public:
     enum Action { Accept, Cancel, Save, SaveAs, Copy, NewShot };
     Editor(const QImage &image, bool overlay);
     QImage result() const;
+    void setImage(const QImage &image); // for an overlay that was opened before the capture finished
     bool hasSelection() const { return !selection.isEmpty(); }
     void setOptionsMenu(QMenu *menu);
     void showNotice(const QString &text);
@@ -52,6 +53,12 @@ private:
     QImage base;
     bool overlay;
     bool done = false;
+    bool pressedEarly = false, heldEarly = false; // mouse use before the image arrived
+    QPointF earlyFrom, earlyTo;
+    QFrame *colorPanel = nullptr;
+    QToolButton *inkButton = nullptr;
+    void setColor(const QColor &c);
+    void showColorPanel();
     QRectF selection; // image pixels
     QVector<Shape> shapes;
     struct State { QImage base; QVector<Shape> shapes; QRectF selection; };

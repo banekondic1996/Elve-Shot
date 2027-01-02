@@ -14,6 +14,8 @@ TITLE, EXE, KDE_KEY, GNOME_KEY, LABWC_KEY, KDE_OWNER = {
 }[APP]
 CFG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 
+OLD = "snapshot-region" if APP == "elve-shot" else "emoji-picker"
+
 def run(*args):
     return subprocess.run(args, capture_output=True, text=True)
 
@@ -28,6 +30,7 @@ def kde(add):
         if rc.exists() and not backup.exists():
             shutil.copy(rc, backup)
         key(KDE_OWNER, "none")
+        key(OLD + ".desktop", "none")  # the first, install.sh based version
         key(APP + ".desktop", KDE_KEY)
     else:
         key(APP + ".desktop", "--delete")
@@ -44,7 +47,7 @@ def gnome(add):
     got = run("gsettings", "get", schema, "custom-keybindings")
     if got.returncode:
         return "Could not read GNOME settings: " + got.stderr.strip()
-    paths = [p for p in ast.literal_eval(got.stdout.strip().replace("@as ", "")) if p != path]
+    paths = [p for p in ast.literal_eval(got.stdout.strip().replace("@as ", "")) if p != path and not p.endswith("/linux-tools-%s/" % ("shot" if APP == "elve-shot" else "emoji"))]
     if add:
         old = run("gsettings", "get", *other)
         if not old.returncode:

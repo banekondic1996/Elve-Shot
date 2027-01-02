@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stop running copies (including the first install.sh version), otherwise an old one keeps
+# answering new launches. Matched on the program path, so this script is never a match.
+pkill -f "^(/usr/bin/|/home/[^ ]*/\.local/bin/)?(elve-shot)( |$)" || true
+pkill -f "^/home/[^ ]*/\.local/bin/snapshot( |$)" || true

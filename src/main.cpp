@@ -208,6 +208,7 @@ private:
     QList<QAction *> imageActions;
     QList<QPointer<Editor>> overlays;
     bool busy = false, waitingOnClipboard = false, ownsCopy = false, started = false;
+    int captureSerial = 0;
 
     void perform(const QString &action) {
         if (action == "region") take(Mode::Region);
@@ -303,6 +304,16 @@ private:
         message({});
         const bool wasVisible = isVisible();
         hide();
+        // KWin keeps panels visible under a transparent fullscreen window (and leaves our own
+        // windows out of the capture), so the user can start dragging straight away.
+        const bool early = mode == Mode::Region && settings().value("delay", 0).toInt() == 0 &&
+            (Capture::backend() == Capture::Backend::KWin || qEnvironmentVariableIsSet("ELVE_EARLY_OVERLAY"));
+        if (early) {
+            openOverlays({}, {});
+            const int serial = ++captureSerial;
+            QTimer::singleShot(wasVisible ? 200 : 60, this, [this, serial] { fillOverlays(serial); });
+            return;
+        }
         // Give the compositor time to remove our window (KWin fades it out), but no longer.
         const int hideTime = !wasVisible ? 0 : Capture::backend() == Capture::Backend::KWin ? 200 : 90;
         const int delay = settings().value("delay", 0).toInt() * 1000 + hideTime;
@@ -326,15 +337,39 @@ private:
         else captured(r.image);
     }
 
-    // One overlay per monitor, each showing its part of the frozen desktop.
-    void openOverlays(const QImage &image, const QString &note) {
+    void fillOverlays(int serial) {
+        if (serial != captureSerial || overlays.isEmpty()) return; // cancelled meanwhile
+        const CaptureResult r = Capture::grab(Mode::Region, opt("pointer"), opt("shadow"));
+        busy = false;
+        if (r.image.isNull()) {
+            closeOverlays();
+            present();
+            message(r.error);
+            return;
+        }
+        for (int i = 0; i < overlays.size(); ++i)
+            if (overlays[i]) overlays[i]->setImage(crops(r.image).value(i));
+    }
+
+    // The part of the desktop picture that belongs to each monitor.
+    static QList<QImage> crops(const QImage &image) {
         QRect all;
         for (QScreen *s : QGuiApplication::screens()) all |= s->geometry();
         const qreal factor = qreal(image.width()) / all.width();
+        QList<QImage> out;
         for (QScreen *s : QGuiApplication::screens()) {
             const QRect g = s->geometry().translated(-all.topLeft());
-            const QRect crop = QRect(g.topLeft() * factor, g.size() * factor) & image.rect();
-            auto *o = new Editor(image.copy(crop), true);
+            out << image.copy(QRect(g.topLeft() * factor, g.size() * factor) & image.rect());
+        }
+        return out;
+    }
+
+    // One overlay per monitor, each showing its part of the frozen desktop.
+    void openOverlays(const QImage &image, const QString &note) {
+        const QList<QImage> parts = image.isNull() ? QList<QImage>() : crops(image);
+        int index = 0;
+        for (QScreen *s : QGuiApplication::screens()) {
+            auto *o = new Editor(parts.value(index++), true);
             overlays.append(o);
             o->setOptionsMenu(makeOptionsMenu(o));
             if (!note.isEmpty()) o->showNotice(note);
@@ -352,6 +387,8 @@ private:
     }
 
     void closeOverlays() {
+        ++captureSerial;
+        busy = false;
         for (const auto &o : std::as_const(overlays))
             if (o) { o->hide(); o->deleteLater(); }
         overlays.clear();

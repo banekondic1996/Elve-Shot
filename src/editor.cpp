@@ -29,8 +29,14 @@ static QPainterPath smoothPath(const QVector<QPointF> &raw) {
 
 Editor::Editor(const QImage &image, bool isOverlay) : base(image), overlay(isOverlay) {
     base.setDevicePixelRatio(1);
-    color = palette().color(QPalette::Highlight);
+    if (base.isNull()) setAttribute(Qt::WA_TranslucentBackground); // invisible until the capture is in
     QSettings prefs("elve", "elve-shot");
+    color = QColor(prefs.value("color", "#ff0000").toString());
+    if (!color.isValid()) color = Qt::red;
+    if (!overlay) { // the overlay always starts by selecting an area
+        const int saved = prefs.value("tool", int(Tool::Pencil)).toInt();
+        tool = saved > int(Tool::Move) && saved <= int(Tool::Number) ? Tool(saved) : Tool::Pencil;
+    }
     brush = qBound(1.0, prefs.value("brush", 4).toDouble(), 40.0);
     strength = qBound(4.0, prefs.value("strength", 12).toDouble(), 60.0);
     setWindowTitle("Snapshot Editor");
@@ -38,14 +44,27 @@ Editor::Editor(const QImage &image, bool isOverlay) : base(image), overlay(isOve
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_DeleteOnClose);
     if (overlay) setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
-    else selection = base.rect();
+    else selection = base.rect(); // the editor window starts with the whole image
+    if (base.isNull()) setCursor(Qt::CrossCursor);
     buildBars();
     syncSlider();
     updateUi();
 }
 
+static QIcon swatch(const QColor &c) {
+    QPixmap pm(18, 18);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setBrush(c);
+    p.setPen(QColor(128, 128, 128));
+    p.drawEllipse(1, 1, 16, 16);
+    return QIcon(pm);
+}
+
 // Overlay: the frame fills the screen. Window: fit between the two toolbars.
 qreal Editor::scale() const {
+    if (base.isNull()) return 1;
     if (overlay) return qreal(QWidget::width()) / base.width();
     return qMin(1.0, qMin(qreal(QWidget::width() - 40) / base.width(),
                           qreal(height() - 150) / base.height()));
@@ -109,13 +128,13 @@ void Editor::buildBars() {
             commitText();
             if (t != Tool::Select) applyCrop(); // leaving the crop tool applies the crop
             tool = t;
+            if (t != Tool::Select && t != Tool::Move) QSettings("elve", "elve-shot").setValue("tool", int(t));
             moving = -1;
             syncSlider();
             updateUi();
             update();
         });
     }
-    if (!overlay) { tool = Tool::Arrow; for (auto *b : group->buttons()) if (b->toolTip() == "Arrow") b->setChecked(true); }
 
     // One slider: brush size for drawing tools, strength for pixelate and blur.
     sizeBox = new QWidget(tools);
@@ -135,27 +154,17 @@ void Editor::buildBars() {
         sliderLabel->setText(QString(obscures() ? "Strength %1" : "Size %1").arg(v));
     });
 
-    // Annotation colour: the system accent plus a few fixed inks.
+    // Annotation colour: quick swatches, or any colour from the picker.
     auto *ink = button(tools, "ellipse", "Colour");
-    auto swatch = [](const QColor &c) {
-        QPixmap pm(18, 18);
-        pm.fill(Qt::transparent);
-        QPainter p(&pm);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.setBrush(c);
-        p.setPen(QColor(128, 128, 128));
-        p.drawEllipse(1, 1, 16, 16);
-        return QIcon(pm);
-    };
+    inkButton = ink;
     ink->setIcon(swatch(color));
     auto *menu = new QMenu(ink);
-    const QList<QPair<QString, QColor>> inks{{"Accent", color}, {"Red", Qt::red}, {"Yellow", Qt::yellow},
-        {"Green", Qt::green}, {"Blue", Qt::blue}, {"Black", Qt::black}, {"White", Qt::white}};
+    const QList<QPair<QString, QColor>> inks{{"Red", Qt::red}, {"Accent", palette().color(QPalette::Highlight)},
+        {"Yellow", Qt::yellow}, {"Green", Qt::green}, {"Blue", Qt::blue}, {"Black", Qt::black}, {"White", Qt::white}};
     for (const auto &c : inks)
-        menu->addAction(swatch(c.second), c.first, this, [this, ink, swatch, v = c.second] {
-            color = v;
-            ink->setIcon(swatch(v));
-        });
+        menu->addAction(swatch(c.second), c.first, this, [this, v = c.second] { setColor(v); });
+    menu->addSeparator();
+    menu->addAction("More colours…", this, &Editor::showColorPanel);
     ink->setMenu(menu);
     ink->setPopupMode(QToolButton::InstantPopup);
 
@@ -186,7 +195,60 @@ void Editor::buildBars() {
     notice = new QLabel(this);
     notice->setStyleSheet("background:palette(window);color:palette(window-text);border-radius:8px;padding:8px 14px");
     notice->setText("Drag to select an area  ·  Enter accepts  ·  Esc cancels");
-    notice->setVisible(overlay);
+    notice->setVisible(overlay && !base.isNull()); // it must not end up in the capture
+}
+
+void Editor::setColor(const QColor &c) {
+    color = c;
+    inkButton->setIcon(swatch(c));
+    QSettings("elve", "elve-shot").setValue("color", c.name());
+}
+
+// The picker lives inside the window: a separate dialog could open behind the fullscreen overlay.
+void Editor::showColorPanel() {
+    if (!colorPanel) {
+        colorPanel = new QFrame(this);
+        colorPanel->setObjectName("panel");
+        colorPanel->setCursor(Qt::ArrowCursor);
+        colorPanel->setStyleSheet("QFrame#panel{background:palette(window);border:1px solid palette(mid);border-radius:12px}");
+        auto *v = new QVBoxLayout(colorPanel);
+        auto *dialog = new QColorDialog(colorPanel);
+        dialog->setObjectName("picker");
+        dialog->setWindowFlags(Qt::Widget);
+        dialog->setOptions(QColorDialog::DontUseNativeDialog | QColorDialog::NoButtons);
+        v->addWidget(dialog);
+        auto *close = new QPushButton("Done", colorPanel);
+        v->addWidget(close, 0, Qt::AlignRight);
+        connect(dialog, &QColorDialog::currentColorChanged, this, &Editor::setColor);
+        connect(close, &QPushButton::clicked, colorPanel, &QWidget::hide);
+        connect(dialog, &QDialog::rejected, colorPanel, &QWidget::hide);
+    }
+    auto *dialog = colorPanel->findChild<QColorDialog *>("picker");
+    const QSignalBlocker block(dialog);
+    dialog->setCurrentColor(color);
+    dialog->show();
+    colorPanel->adjustSize();
+    colorPanel->move(qMax(0, (QWidget::width() - colorPanel->width()) / 2),
+                     qMax(0, (height() - colorPanel->height()) / 2));
+    colorPanel->show();
+    colorPanel->raise();
+}
+
+void Editor::setImage(const QImage &image) {
+    base = image;
+    base.setDevicePixelRatio(1);
+    if (pressedEarly) { // apply a selection the user started before we had the picture
+        anchor = toImage(earlyFrom);
+        last = toImage(earlyTo);
+        selection = QRectF(anchor, last).normalized() & QRectF(base.rect());
+        drag = heldEarly ? NewSelection : None;
+        if (!heldEarly && (selection.width() < 3 || selection.height() < 3)) selection = {};
+        notice->hide();
+    } else {
+        notice->show();
+    }
+    updateUi();
+    update();
 }
 
 void Editor::syncSlider() {
@@ -349,6 +411,7 @@ QImage Editor::result() const {
 }
 
 void Editor::paintEvent(QPaintEvent *) {
+    if (base.isNull()) return;
     QPainter p(this);
     if (!overlay) p.fillRect(rect(), palette().window());
     p.save();
@@ -447,6 +510,12 @@ void Editor::commitText() {
 
 void Editor::mousePressEvent(QMouseEvent *e) {
     if (e->button() != Qt::LeftButton) return;
+    if (base.isNull()) { // remember the drag; setImage() turns it into a selection
+        pressedEarly = heldEarly = true;
+        earlyFrom = earlyTo = e->position();
+        emit selectionStarted();
+        return;
+    }
     commitText();
     notice->hide();
     const QPointF pos = e->position(), ip = toImage(pos);
@@ -502,6 +571,10 @@ bool Editor::eventFilter(QObject *o, QEvent *e) {
 }
 
 void Editor::mouseMoveEvent(QMouseEvent *e) {
+    if (base.isNull()) {
+        if (heldEarly) earlyTo = e->position();
+        return;
+    }
     const QPointF pos = e->position();
     const QPointF ip = toImage(pos);
     const QPointF delta = ip - last;
@@ -552,7 +625,11 @@ void Editor::mouseMoveEvent(QMouseEvent *e) {
     update();
 }
 
-void Editor::mouseReleaseEvent(QMouseEvent *) {
+void Editor::mouseReleaseEvent(QMouseEvent *e) {
+    if (base.isNull()) {
+        if (heldEarly) { earlyTo = e->position(); heldEarly = false; }
+        return;
+    }
     if (drag == NewSelection && (selection.width() < 3 || selection.height() < 3))
         selection = overlay ? QRectF() : QRectF(base.rect());
     drag = None;
@@ -569,6 +646,11 @@ void Editor::wheelEvent(QWheelEvent *e) { // wheel adjusts the same value as the
 
 void Editor::keyPressEvent(QKeyEvent *e) {
     const bool ctrl = e->modifiers() & Qt::ControlModifier, shift = e->modifiers() & Qt::ShiftModifier;
+    if (colorPanel && colorPanel->isVisible()) { // Enter and Esc only close the colour picker
+        if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) colorPanel->hide();
+        return;
+    }
+    if (base.isNull() && e->key() != Qt::Key_Escape) return;
     if (textEdit && e->key() == Qt::Key_Escape) { textEdit->clear(); commitText(); }
     else if (e->key() == Qt::Key_Escape) finish(Cancel);
     else if (textEdit) return;
