@@ -39,6 +39,9 @@ Editor::Editor(const QImage &image, bool isOverlay) : base(image), overlay(isOve
     }
     brush = qBound(1.0, prefs.value("brush", 4).toDouble(), 40.0);
     strength = qBound(4.0, prefs.value("strength", 12).toDouble(), 60.0);
+    textSize = qBound(8.0, prefs.value("textSize", 24).toDouble(), 160.0);
+    fontFamily = prefs.value("font", font().family()).toString();
+    markerAlpha = qBound(10, prefs.value("markerOpacity", 40).toInt(), 100);
     setWindowTitle("Snapshot Editor");
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
@@ -80,6 +83,7 @@ void Editor::buildBars() {
         auto *f = new QFrame(this);
         f->setObjectName("bar");
         f->setCursor(Qt::ArrowCursor);
+        f->setAttribute(Qt::WA_NoMousePropagation); // clicks between buttons are not drawing
         auto *l = new QHBoxLayout(f);
         l->setContentsMargins(6, 5, 6, 5);
         l->setSpacing(2);
@@ -130,6 +134,7 @@ void Editor::buildBars() {
             tool = t;
             if (t != Tool::Select && t != Tool::Move) QSettings("elve", "elve-shot").setValue("tool", int(t));
             moving = -1;
+            tweaked.clear();
             syncSlider();
             updateUi();
             update();
@@ -141,7 +146,7 @@ void Editor::buildBars() {
     auto *sl = new QHBoxLayout(sizeBox);
     sl->setContentsMargins(8, 0, 4, 0);
     sliderLabel = new QLabel(sizeBox);
-    sliderLabel->setMinimumWidth(sliderLabel->fontMetrics().horizontalAdvance("Strength 60"));
+    sliderLabel->setMinimumWidth(sliderLabel->fontMetrics().horizontalAdvance("Text size 160"));
     slider = new QSlider(Qt::Horizontal, sizeBox);
     slider->setFixedWidth(100);
     slider->setFocusPolicy(Qt::NoFocus);
@@ -149,10 +154,60 @@ void Editor::buildBars() {
     sl->addWidget(slider);
     tools->layout()->addWidget(sizeBox);
     connect(slider, &QSlider::valueChanged, this, [this](int v) {
-        (obscures() ? strength : brush) = v;
-        QSettings("elve", "elve-shot").setValue(obscures() ? "strength" : "brush", v);
-        sliderLabel->setText(QString(obscures() ? "Strength %1" : "Size %1").arg(v));
+        if (hasTarget()) { // resize or restrength the picked shape, leaving the defaults alone
+            tweakTarget("size");
+            shapes[moving].width = v;
+            update();
+        } else {
+            const char *key = textMode() ? "textSize" : obscures() ? "strength" : "brush";
+            (textMode() ? textSize : obscures() ? strength : brush) = v;
+            QSettings("elve", "elve-shot").setValue(key, v);
+        }
+        sliderLabel->setText(QString(textMode() ? "Text size %1" : obscures() ? "Strength %1" : "Size %1").arg(v));
+        styleTextEdit();
     });
+    connect(slider, &QSlider::sliderReleased, this, [this] { tweaked.clear(); }); // one drag, one undo step
+    alphaBox = new QWidget(tools);
+    auto *al = new QHBoxLayout(alphaBox);
+    al->setContentsMargins(8, 0, 4, 0);
+    alphaLabel = new QLabel(alphaBox);
+    alphaLabel->setMinimumWidth(alphaLabel->fontMetrics().horizontalAdvance("Opacity 100%"));
+    alphaSlider = new QSlider(Qt::Horizontal, alphaBox);
+    alphaSlider->setRange(10, 100);
+    alphaSlider->setFixedWidth(100);
+    alphaSlider->setFocusPolicy(Qt::NoFocus);
+    al->addWidget(alphaLabel);
+    al->addWidget(alphaSlider);
+    tools->layout()->addWidget(alphaBox);
+    connect(alphaSlider, &QSlider::sliderReleased, this, [this] { tweaked.clear(); });
+    connect(alphaSlider, &QSlider::valueChanged, this, [this](int v) {
+        if (hasTarget()) {
+            tweakTarget("alpha");
+            shapes[moving].alpha = v;
+            update();
+        } else {
+            markerAlpha = v;
+            QSettings("elve", "elve-shot").setValue("markerOpacity", v);
+        }
+        alphaLabel->setText(QString("Opacity %1%").arg(v));
+    });
+    fontBox = new QFontComboBox(tools);
+    fontBox->setFixedWidth(170);
+    fontBox->setEditable(false);
+    fontBox->setToolTip("Font");
+    tools->layout()->addWidget(fontBox);
+    connect(fontBox, &QFontComboBox::currentFontChanged, this, [this](const QFont &f) {
+        if (hasTarget()) {
+            tweakTarget("font");
+            shapes[moving].font = f.family();
+            update();
+            return;
+        }
+        fontFamily = f.family();
+        QSettings("elve", "elve-shot").setValue("font", fontFamily);
+        styleTextEdit();
+    });
+    connect(fontBox, QOverload<int>::of(&QComboBox::activated), this, [this] { if (textEdit) textEdit->setFocus(); });
 
     // Annotation colour: quick swatches, or any colour from the picker.
     auto *ink = button(tools, "ellipse", "Colour");
@@ -198,10 +253,26 @@ void Editor::buildBars() {
     notice->setVisible(overlay && !base.isNull()); // it must not end up in the capture
 }
 
+void Editor::tweakTarget(const char *what) {
+    const QString key = QString("%1:%2").arg(moving).arg(what);
+    if (tweaked == key) return; // a run of slider steps is a single change
+    checkpoint();
+    tweaked = key;
+    updateUi();
+}
+
 void Editor::setColor(const QColor &c) {
+    if (hasTarget()) {
+        tweakTarget("color");
+        shapes[moving].color = c;
+        inkButton->setIcon(swatch(c));
+        update();
+        return;
+    }
     color = c;
     inkButton->setIcon(swatch(c));
     QSettings("elve", "elve-shot").setValue("color", c.name());
+    styleTextEdit();
 }
 
 // The picker lives inside the window: a separate dialog could open behind the fullscreen overlay.
@@ -220,12 +291,15 @@ void Editor::showColorPanel() {
         auto *close = new QPushButton("Done", colorPanel);
         v->addWidget(close, 0, Qt::AlignRight);
         connect(dialog, &QColorDialog::currentColorChanged, this, &Editor::setColor);
-        connect(close, &QPushButton::clicked, colorPanel, &QWidget::hide);
+        connect(close, &QPushButton::clicked, this, [this] {
+            colorPanel->hide();
+            if (textEdit) textEdit->setFocus();
+        });
         connect(dialog, &QDialog::rejected, colorPanel, &QWidget::hide);
     }
     auto *dialog = colorPanel->findChild<QColorDialog *>("picker");
     const QSignalBlocker block(dialog);
-    dialog->setCurrentColor(color);
+    dialog->setCurrentColor(hasTarget() ? shapes[moving].color : color);
     dialog->show();
     colorPanel->adjustSize();
     colorPanel->move(qMax(0, (QWidget::width() - colorPanel->width()) / 2),
@@ -252,12 +326,70 @@ void Editor::setImage(const QImage &image) {
 }
 
 void Editor::syncSlider() {
-    const bool used = tool != Tool::Select && tool != Tool::Move;
-    sizeBox->setVisible(used);
-    const QSignalBlocker block(slider);
-    slider->setRange(obscures() ? 4 : 1, obscures() ? 60 : 40);
-    slider->setValue(int(toolSize()));
-    sliderLabel->setText(QString(obscures() ? "Strength %1" : "Size %1").arg(int(toolSize())));
+    const bool text = textMode(), target = hasTarget();
+    const Tool k = kind();
+    sizeBox->setVisible(k != Tool::Select && k != Tool::Move);
+    alphaBox->setVisible(k == Tool::Marker);
+    fontBox->setVisible(text);
+    const QSignalBlocker block(slider), block2(fontBox), block3(alphaSlider);
+    slider->setRange(text ? 8 : obscures() ? 4 : 1, text ? 160 : obscures() ? 60 : 40);
+    slider->setValue(qRound(toolSize()));
+    alphaSlider->setValue(target ? shapes[moving].alpha : markerAlpha);
+    const QString family = target && text ? shapes[moving].font : fontFamily;
+    fontBox->setCurrentFont(QFont(family));
+    if (inkButton) inkButton->setIcon(swatch(target ? shapes[moving].color : color));
+    sliderLabel->setText(QString(text ? "Text size %1" : obscures() ? "Strength %1" : "Size %1").arg(qRound(toolSize())));
+    alphaLabel->setText(QString("Opacity %1%").arg(alphaSlider->value()));
+}
+
+// Boxes and freehand strokes get eight handles, lines their two ends, labels and markers four corners.
+QVector<QPointF> Editor::shapeHandles() const {
+    if (!hasTarget()) return {};
+    const Shape &s = shapes[moving];
+    if (s.tool == Tool::Line || s.tool == Tool::Arrow)
+        return {toWidget({s.pts.first(), QSizeF()}).topLeft(), toWidget({s.pts.last(), QSizeF()}).topLeft()};
+    const QRectF r = toWidget(bounds(s)).adjusted(-4, -4, 4, 4);
+    if (s.tool == Tool::Text || s.tool == Tool::Number)
+        return {r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()};
+    return {r.topLeft(), {r.center().x(), r.top()}, r.topRight(), {r.right(), r.center().y()},
+            r.bottomRight(), {r.center().x(), r.bottom()}, r.bottomLeft(), {r.left(), r.center().y()}};
+}
+
+int Editor::shapeHandleAt(const QPointF &pos) const {
+    const auto h = shapeHandles();
+    for (int i = 0; i < h.size(); ++i)
+        if (QLineF(h[i], pos).length() <= 10) return i;
+    return -1;
+}
+
+// Always computed from the shape as it was grabbed, so dragging back and forth loses nothing.
+void Editor::resizeShape(const QPointF &delta) {
+    Shape s = grabbed;
+    if (s.tool == Tool::Line || s.tool == Tool::Arrow) {
+        (handle == 0 ? s.pts.first() : s.pts.last()) += delta;
+    } else if (s.tool == Tool::Text || s.tool == Tool::Number) {
+        // Scale about the opposite corner.
+        const QRectF b = bounds(grabbed);
+        const QPointF corner[] = {b.topLeft(), b.topRight(), b.bottomRight(), b.bottomLeft()};
+        const QPointF fixed = corner[(handle + 2) % 4];
+        const qreal before = qMax(1.0, QLineF(fixed, corner[handle]).length());
+        const qreal factor = QLineF(fixed, corner[handle] + delta).length() / before;
+        const bool text = s.tool == Tool::Text;
+        s.width = qBound(text ? 8.0 : 3.0, grabbed.width * factor, text ? 160.0 : 40.0);
+        if (text) s.pts[0] = fixed + (grabbed.pts[0] - fixed) * (s.width / grabbed.width);
+    } else {
+        const QRectF old = bounds(grabbed);
+        QRectF r = old;
+        if (handle == 0 || handle == 6 || handle == 7) r.setLeft(old.left() + delta.x());
+        if (handle >= 2 && handle <= 4) r.setRight(old.right() + delta.x());
+        if (handle <= 2) r.setTop(old.top() + delta.y());
+        if (handle >= 4 && handle <= 6) r.setBottom(old.bottom() + delta.y());
+        for (QPointF &q : s.pts) { // a perfectly straight stroke has no extent to scale: it only moves
+            q.setX(old.width() >= 1 ? r.left() + (q.x() - old.left()) / old.width() * r.width() : q.x() + r.left() - old.left());
+            q.setY(old.height() >= 1 ? r.top() + (q.y() - old.top()) / old.height() * r.height() : q.y() + r.top() - old.top());
+        }
+    }
+    shapes[moving] = s;
 }
 
 void Editor::setOptionsMenu(QMenu *m) {
@@ -316,11 +448,8 @@ QVector<QPointF> Editor::handles() const {
 }
 
 QRectF Editor::bounds(const Shape &s) const {
-    if (s.tool == Tool::Text) {
-        QFont f = font();
-        f.setPixelSize(int(s.width * 5));
-        return QFontMetricsF(f).boundingRect(s.text).translated(s.pts[0]);
-    }
+    if (s.tool == Tool::Text)
+        return QFontMetricsF(textFont(s.font, s.width)).boundingRect(s.text).translated(s.pts[0]);
     if (s.tool == Tool::Number) {
         const qreal r = s.width * 3.5;
         return {s.pts[0] - QPointF(r, r), QSizeF(2 * r, 2 * r)};
@@ -340,7 +469,7 @@ void Editor::draw(QPainter &p, const Shape &s) const {
     case Tool::Marker: {
         if (s.tool == Tool::Marker) {
             QColor c = s.color;
-            c.setAlpha(100);
+            c.setAlpha(s.alpha * 255 / 100);
             p.setPen(QPen(c, s.width * 5, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin));
         }
         p.drawPath(smoothPath(s.pts));
@@ -378,9 +507,7 @@ void Editor::draw(QPainter &p, const Shape &s) const {
         break;
     }
     case Tool::Text: {
-        QFont f = font();
-        f.setPixelSize(int(s.width * 5));
-        p.setFont(f);
+        p.setFont(textFont(s.font, s.width));
         p.drawText(a, s.text);
         break;
     }
@@ -417,21 +544,29 @@ void Editor::paintEvent(QPaintEvent *) {
     p.save();
     p.translate(origin());
     p.scale(scale(), scale());
+    p.setClipRect(base.rect()); // what falls outside the picture is not saved either
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     if (pixmapKey != base.cacheKey()) {
         pixmapKey = base.cacheKey();
         basePixmap = QPixmap::fromImage(base);
     }
     p.drawPixmap(0, 0, basePixmap);
-    for (const Shape &s : shapes) draw(p, s);
+    for (int i = 0; i < shapes.size(); ++i)
+        if (i != editing) draw(p, shapes[i]); // the one being retyped is shown by the text box
     p.restore();
     p.setRenderHint(QPainter::Antialiasing);
     const QColor accent = palette().color(QPalette::Highlight);
-    if (tool == Tool::Move && moving >= 0 && moving < shapes.size()) {
+    const auto drawTarget = [&] {
+        if (!hasTarget()) return;
+        const Tool t = shapes[moving].tool;
         p.setPen(QPen(accent, 1, Qt::DashLine));
-        p.drawRect(toWidget(bounds(shapes[moving])).adjusted(-4, -4, 4, 4));
-    }
-    if (!overlay && tool != Tool::Select) return;
+        p.setBrush(Qt::NoBrush);
+        if (t != Tool::Line && t != Tool::Arrow) p.drawRect(toWidget(bounds(shapes[moving])).adjusted(-4, -4, 4, 4));
+        p.setPen(QPen(Qt::white, 1.5));
+        p.setBrush(accent);
+        for (const QPointF &h : shapeHandles()) p.drawEllipse(h, 5, 5);
+    };
+    if (!overlay && tool != Tool::Select) { drawTarget(); return; }
     QPainterPath shade;
     shade.addRect(overlay ? QRectF(rect()) : toWidget(base.rect()));
     if (!selection.isEmpty()) {
@@ -441,15 +576,17 @@ void Editor::paintEvent(QPaintEvent *) {
     }
     p.fillPath(shade, QColor(0, 0, 0, 110));
     if (selection.isEmpty()) return;
+    p.setBrush(Qt::NoBrush);
     p.setPen(QPen(accent, 1.5));
     p.setBrush(Qt::NoBrush);
     p.drawRect(toWidget(selection));
     p.setPen(Qt::NoPen);
     p.setBrush(accent);
     for (const QPointF &h : handles()) p.drawEllipse(h, 8, 8);
+    drawTarget();
 }
 
-void Editor::resizeEvent(QResizeEvent *) { updateUi(); }
+void Editor::resizeEvent(QResizeEvent *) { updateUi(); styleTextEdit(); }
 
 void Editor::applyCrop() {
     const QRect r = selection.toAlignedRect().intersected(base.rect());
@@ -471,6 +608,8 @@ void Editor::restore(const State &s) {
         selection = s.selection;
     }
     moving = -1;
+    tweaked.clear();
+    syncSlider();
     updateUi();
     update();
 }
@@ -489,23 +628,108 @@ void Editor::undo() {
 }
 
 void Editor::redo() {
+    commitText();
     if (redoStack.isEmpty()) return;
     undoStack.append(state());
     restore(redoStack.takeLast());
 }
 
-void Editor::commitText() {
-    if (!textEdit) return;
-    QLineEdit *e = textEdit;
-    textEdit = nullptr;
-    if (!e->text().isEmpty()) {
-        checkpoint();
-        shapes.append({Tool::Text, {anchor}, color, qMax(3.0, brush), e->text()});
+QFont Editor::textFont(const QString &family, qreal pixels) const {
+    QFont f = font();
+    if (!family.isEmpty()) f.setFamily(family);
+    f.setPixelSize(qMax(1, qRound(pixels)));
+    return f;
+}
+
+// A transparent text box sits exactly where the label will be drawn, in the same font, size and
+// colour, so what you type is what you get.
+void Editor::beginText(int index, const QPointF &at) {
+    editing = index;
+    textAnchor = at;
+    if (index >= 0) { // pick up the label's own look
+        const Shape &s = shapes[index];
+        color = s.color;
+        textSize = s.width;
+        fontFamily = s.font;
+        textAnchor = s.pts[0];
+        inkButton->setIcon(swatch(color));
     }
-    e->deleteLater();
-    setFocus();
+    textEdit = new QLineEdit(this);
+    textEdit->setFrame(false);
+    textEdit->setContextMenuPolicy(Qt::NoContextMenu);
+    if (index >= 0) textEdit->setText(shapes[index].text);
+    textEdit->installEventFilter(this);
+    connect(textEdit, &QLineEdit::textChanged, this, &Editor::styleTextEdit);
+    styleTextEdit();
+    textEdit->show();
+    textEdit->setFocus();
+    syncSlider();
     updateUi();
     update();
+}
+
+void Editor::styleTextEdit() {
+    if (!textEdit) return;
+    const QFont f = textFont(fontFamily, textSize * scale());
+    const QString style = QString("QLineEdit{background:transparent;border:1px dashed %1;padding:0;"
+                                  "color:%2;font-family:\"%3\";font-size:%4px}")
+        .arg(palette().color(QPalette::Highlight).name(), color.name(), f.family()).arg(f.pixelSize());
+    if (textEdit->styleSheet() != style) textEdit->setStyleSheet(style);
+    textEdit->setFont(f);
+    const QFontMetrics m(f);
+    const QPointF at = textAnchor * scale() + origin(); // left end of the text baseline
+    textEdit->setGeometry(qRound(at.x()) - 3, qRound(at.y()) - m.ascent() - 2,
+                          m.horizontalAdvance(textEdit->text()) + m.averageCharWidth() * 2 + 10, m.height() + 4);
+    textEdit->setCursorPosition(textEdit->cursorPosition()); // keep the start visible after resizing
+}
+
+void Editor::commitText(bool keep) {
+    if (!textEdit) return;
+    QLineEdit *box = textEdit;
+    const QString text = box->text();
+    const int index = editing;
+    textEdit = nullptr;
+    editing = -1;
+    box->hide();
+    box->deleteLater();
+    if (keep && index >= 0 && index < shapes.size()) {
+        const Shape &old = shapes[index];
+        if (text != old.text || color != old.color || textSize != old.width || fontFamily != old.font) {
+            checkpoint();
+            if (text.isEmpty()) shapes.removeAt(index);
+            else shapes[index] = {Tool::Text, shapes[index].pts, color, textSize, text, 0, fontFamily};
+        }
+        moving = -1;
+    } else if (keep && index < 0 && !text.isEmpty()) {
+        checkpoint();
+        shapes.append({Tool::Text, {textAnchor}, color, textSize, text, 0, fontFamily});
+    }
+    if (index >= 0) { // go back to the user's own choices
+        QSettings prefs("elve", "elve-shot");
+        color = QColor(prefs.value("color", "#ff0000").toString());
+        textSize = prefs.value("textSize", 24).toDouble();
+        fontFamily = prefs.value("font", font().family()).toString();
+        inkButton->setIcon(swatch(color));
+    }
+    setFocus();
+    syncSlider();
+    updateUi();
+    update();
+}
+
+void Editor::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (tool == Tool::Move && e->button() == Qt::LeftButton && !base.isNull()) {
+        commitText();
+        const QPointF ip = toImage(e->position());
+        for (int i = shapes.size() - 1; i >= 0; --i)
+            if (shapes[i].tool == Tool::Text && bounds(shapes[i]).adjusted(-8, -8, 8, 8).contains(ip)) {
+                drag = None;
+                moving = -1;
+                beginText(i, shapes[i].pts[0]);
+                return;
+            }
+    }
+    mousePressEvent(e);
 }
 
 void Editor::mousePressEvent(QMouseEvent *e) {
@@ -520,6 +744,14 @@ void Editor::mousePressEvent(QMouseEvent *e) {
     notice->hide();
     const QPointF pos = e->position(), ip = toImage(pos);
     last = anchor = ip;
+    tweaked.clear();
+    if (const int h = shapeHandleAt(pos); h >= 0) {
+        handle = h;
+        grabbed = shapes[moving];
+        moved = false;
+        drag = ResizeShape;
+        return;
+    }
     if (overlay || tool == Tool::Select) {
         const auto h = handles();
         for (int i = 0; !selection.isEmpty() && i < h.size(); ++i)
@@ -538,15 +770,12 @@ void Editor::mousePressEvent(QMouseEvent *e) {
         moving = -1;
         for (int i = shapes.size() - 1; i >= 0; --i)
             if (bounds(shapes[i]).adjusted(-8, -8, 8, 8).contains(ip)) { moving = i; break; }
-        if (moving >= 0) { checkpoint(); drag = MoveShape; }
+        if (moving >= 0) { moved = false; drag = MoveShape; }
+        syncSlider();
+        updateUi();
         update();
     } else if (tool == Tool::Text) {
-        textEdit = new QLineEdit(this);
-        textEdit->setPlaceholderText("Type, then Enter");
-        textEdit->setGeometry(int(pos.x()), int(pos.y()) - 16, 240, 32);
-        textEdit->show();
-        textEdit->installEventFilter(this);
-        textEdit->setFocus();
+        beginText(-1, ip);
     } else if (tool == Tool::Number) {
         int n = 1;
         for (const Shape &s : shapes) if (s.tool == Tool::Number) n = qMax(n, s.number + 1);
@@ -557,6 +786,7 @@ void Editor::mousePressEvent(QMouseEvent *e) {
     } else if (tool != Tool::Select) {
         checkpoint();
         shapes.append({tool, {ip, ip}, color, toolSize(), {}});
+        shapes.last().alpha = markerAlpha;
         drag = Drawing;
     }
 }
@@ -590,6 +820,13 @@ void Editor::mouseMoveEvent(QMouseEvent *e) {
             for (int i = 0; !selection.isEmpty() && i < h.size(); ++i)
                 if (QLineF(h[i], pos).length() <= 12) c = shapesAt[i % 4];
         }
+        if (const int h = shapeHandleAt(pos); h >= 0) {
+            const Tool t = shapes[moving].tool;
+            const Qt::CursorShape box[] = {Qt::SizeFDiagCursor, Qt::SizeVerCursor, Qt::SizeBDiagCursor, Qt::SizeHorCursor};
+            c = t == Tool::Line || t == Tool::Arrow ? Qt::SizeAllCursor
+                : t == Tool::Text || t == Tool::Number ? (h % 2 ? Qt::SizeBDiagCursor : Qt::SizeFDiagCursor)
+                : box[h % 4];
+        }
         setCursor(c);
         return;
     }
@@ -618,7 +855,13 @@ void Editor::mouseMoveEvent(QMouseEvent *e) {
         else shapes.last().pts.last() = ip;
         break;
     case MoveShape:
+        if (!moved && !delta.isNull()) { checkpoint(); moved = true; } // a plain click is not an edit
         for (QPointF &q : shapes[moving].pts) q += delta;
+        break;
+    case ResizeShape:
+        if (!moved && ip != anchor) { checkpoint(); moved = true; }
+        resizeShape(ip - anchor);
+        syncSlider();
         break;
     }
     updateUi();
@@ -638,7 +881,7 @@ void Editor::mouseReleaseEvent(QMouseEvent *e) {
 }
 
 void Editor::wheelEvent(QWheelEvent *e) { // wheel adjusts the same value as the slider
-    if (tool == Tool::Select || tool == Tool::Move || e->angleDelta().y() == 0) return;
+    if (kind() == Tool::Select || kind() == Tool::Move || e->angleDelta().y() == 0) return;
     slider->setValue(slider->value() + (e->angleDelta().y() > 0 ? 1 : -1));
     showNotice(sliderLabel->text());
     QTimer::singleShot(900, notice, &QWidget::hide);
@@ -651,7 +894,7 @@ void Editor::keyPressEvent(QKeyEvent *e) {
         return;
     }
     if (base.isNull() && e->key() != Qt::Key_Escape) return;
-    if (textEdit && e->key() == Qt::Key_Escape) { textEdit->clear(); commitText(); }
+    if (textEdit && e->key() == Qt::Key_Escape) commitText(false);
     else if (e->key() == Qt::Key_Escape) finish(Cancel);
     else if (textEdit) return;
     else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) cropPending() ? applyCrop() : finish(Accept);
@@ -663,6 +906,7 @@ void Editor::keyPressEvent(QKeyEvent *e) {
         checkpoint();
         shapes.removeAt(moving);
         moving = -1;
+        syncSlider();
         updateUi();
         update();
     }

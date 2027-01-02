@@ -1,3 +1,5 @@
+#include <QDBusInterface>
+#include <QDBusMessage>
 #include "capture.h"
 #include "editor.h"
 #include "icons.h"
@@ -11,6 +13,34 @@ static QSettings &settings() {
     return s;
 }
 static bool opt(const char *key, bool def = false) { return settings().value(key, def).toBool(); }
+
+// KWin fades closed windows out unless they are marked to skip that. A small KWin script marks ours,
+// so they vanish at once. It stays loaded for the session and touches no other application.
+static bool skipCloseAnimation() {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString path = dir + "/kwin-instant-close.js";
+    QFile file(path);
+    if (!QDir().mkpath(dir) || !file.open(QIODevice::WriteOnly)) return false;
+    file.write("function mark(w) { if (w && String(w.resourceClass) == 'elve-shot') w.skipsCloseAnimation = true; }\n"
+               "(workspace.windowList ? workspace.windowList() : workspace.clientList()).forEach(mark);\n"
+               "(workspace.windowAdded || workspace.clientAdded).connect(mark);\n");
+    file.close();
+    QDBusInterface scripting("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting");
+    const QString name = "elve-shot-instant-close";
+    if (scripting.call("isScriptLoaded", name).arguments().value(0).toBool()) return true;
+    const QDBusMessage loaded = scripting.call("loadScript", path, name);
+    if (loaded.type() == QDBusMessage::ErrorMessage || loaded.arguments().value(0).toInt() < 0) return false;
+    return scripting.call("start").type() != QDBusMessage::ErrorMessage;
+}
+
+// How long KWin takes to fade a closed window away, following the desktop's animation speed.
+// Capturing sooner puts a ghost of our window into the picture.
+static int kwinFadeTime() {
+    const QSettings kde(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/kdeglobals",
+                        QSettings::IniFormat);
+    const double speed = qBound(0.0, kde.value("KDE/AnimationDurationFactor", 1.0).toDouble(), 4.0);
+    return 150 + int(250 * speed);
+}
 
 // The "Screenshot Settings" panel shared by the main window and the overlay.
 static QMenu *makeOptionsMenu(QWidget *parent) {
@@ -65,14 +95,44 @@ static QMenu *makeOptionsMenu(QWidget *parent) {
 class Preview : public QWidget {
 public:
     QImage image;
-    Preview() { setMinimumSize(640, 380); }
+    Preview() {
+        setMinimumSize(640, 380);
+        setMouseTracking(true);
+    }
 protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        pressed = e->button() == Qt::LeftButton && shown.contains(e->position());
+        pressAt = e->pos();
+    }
+    void mouseReleaseEvent(QMouseEvent *) override { pressed = false; }
+    // The picture can be dragged into other apps, which receive it as a PNG file.
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!e->buttons()) {
+            if (shown.contains(e->position())) setCursor(Qt::OpenHandCursor);
+            else unsetCursor();
+            return;
+        }
+        if (!pressed || image.isNull() || (e->pos() - pressAt).manhattanLength() < QApplication::startDragDistance()) return;
+        pressed = false;
+        const QString path = dragFile();
+        if (path.isEmpty()) return;
+        auto *data = new QMimeData;
+        data->setUrls({QUrl::fromLocalFile(path)});
+        data->setImageData(image); // for targets that take pictures, not files
+        auto *drag = new QDrag(this);
+        drag->setMimeData(data);
+        const QPixmap thumb = QPixmap::fromImage(image.scaled(180, 180, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        drag->setPixmap(thumb);
+        drag->setHotSpot(QPoint(thumb.width() / 2, thumb.height() / 2));
+        drag->exec(Qt::CopyAction);
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.fillRect(rect(), palette().base());
         if (image.isNull()) {
             p.setPen(palette().color(QPalette::PlaceholderText));
             p.drawText(rect(), Qt::AlignCenter, "No screenshot yet.\nChoose a capture mode below.");
+            shown = QRectF();
             return;
         }
         QSizeF s = image.size() / devicePixelRatioF();
@@ -86,6 +146,27 @@ protected:
             p.drawRoundedRect(r.adjusted(-i, -i + 2, i, i + 2), i + 2, i + 2);
         }
         p.drawImage(r, image);
+        shown = r;
+    }
+private:
+    QRectF shown;
+    QPoint pressAt;
+    bool pressed = false;
+    qint64 fileKey = 0;
+    QString file;
+
+    // The file stays after the drop because some apps read it later; day-old ones are cleared.
+    QString dragFile() {
+        if (fileKey == image.cacheKey() && QFile::exists(file)) return file;
+        QDir dir(QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/drag");
+        if (!dir.mkpath(".")) return {};
+        for (const QFileInfo &f : dir.entryInfoList(QDir::Files))
+            if (f.lastModified().secsTo(QDateTime::currentDateTime()) > 86400) dir.remove(f.fileName());
+        const QString path = dir.filePath(
+            "Screenshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz") + ".png");
+        if (!image.save(path, "PNG")) return {};
+        fileKey = image.cacheKey();
+        return file = path;
     }
 };
 
@@ -100,21 +181,24 @@ public:
         v->setContentsMargins(0, 0, 0, 0);
         v->setSpacing(0);
 
-        auto *bar = addToolBar("Main");
-        bar->setMovable(false);
-        bar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        bar->setIconSize({18, 18});
+        // Same buttons as the bottom row, directly on the window with no bar behind them.
+        auto *top = new QHBoxLayout;
+        top->setContentsMargins(10, 10, 10, 6);
+        top->setSpacing(8);
         auto add = [&](const QString &icon, const QString &text, const QKeySequence &key, auto fn) {
-            QAction *a = bar->addAction(lineIcon(icon), text);
-            a->setShortcut(key);
-            connect(a, &QAction::triggered, this, fn);
-            return a;
+            auto *b = new QPushButton(lineIcon(icon), text);
+            b->setMinimumHeight(38);
+            b->setShortcut(key);
+            connect(b, &QPushButton::clicked, this, fn);
+            top->addWidget(b, 1);
+            return b;
         };
         imageActions << add("save", "Save", QKeySequence::Save, [this] { if (save()) maybeQuit(); })
                      << add("saveas", "Save As…", QKeySequence("Ctrl+Shift+S"), [this] { if (saveAs()) maybeQuit(); })
                      << add("copy", "Copy", QKeySequence::Copy, [this] { copy(); maybeQuit(); })
                      << add("edit", "Edit…", QKeySequence("Ctrl+E"), [this] { edit(); });
         add("configure", "Configure…", QKeySequence::Preferences, [this] { configure(); });
+        v->addLayout(top);
 
         preview = new Preview;
         v->addWidget(preview, 1);
@@ -125,8 +209,8 @@ public:
         v->addWidget(status);
 
         auto *buttons = new QHBoxLayout;
-        buttons->setContentsMargins(8, 8, 8, 8);
-        buttons->setSpacing(10);
+        buttons->setContentsMargins(10, 6, 10, 10);
+        buttons->setSpacing(8);
         auto push = [&](const QString &icon, const QString &text) {
             auto *b = new QPushButton(lineIcon(icon), text);
             b->setMinimumHeight(38);
@@ -154,10 +238,7 @@ public:
         setCentralWidget(central);
         // Rounded, flat controls. Only palette roles, so they follow the system colours.
         setStyleSheet(
-            "QToolBar{border:none;spacing:2px;padding:2px 4px}"
-            "QToolBar QToolButton{border:1px solid transparent;border-radius:8px;padding:3px 7px}"
-            "QToolBar QToolButton:hover{background:palette(button);border-color:palette(highlight)}"
-            "QToolBar QToolButton:pressed{background:palette(highlight);color:palette(highlighted-text)}"
+            "QMainWindow{background:palette(base)}"
             "QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);"
             "border-radius:12px;padding:8px 14px}"
             "QPushButton:hover{border-color:palette(highlight)}"
@@ -205,8 +286,9 @@ private:
     Preview *preview;
     QLabel *status;
     QMenu *menu;
-    QList<QAction *> imageActions;
+    QList<QPushButton *> imageActions;
     QList<QPointer<Editor>> overlays;
+    const bool instantClose = Capture::backend() == Capture::Backend::KWin && skipCloseAnimation();
     bool busy = false, waitingOnClipboard = false, ownsCopy = false, started = false;
     int captureSerial = 0;
 
@@ -286,7 +368,7 @@ private:
     void setImage(const QImage &img) {
         preview->image = img;
         preview->update();
-        for (QAction *a : imageActions) a->setEnabled(!img.isNull());
+        for (QPushButton *a : imageActions) a->setEnabled(!img.isNull());
     }
 
     // Closes the app, but stays hidden while it still has to serve the clipboard.
@@ -298,26 +380,27 @@ private:
         else qApp->quit();
     }
 
-    void take(Mode mode) {
+    // windowClosing: another of our windows (the editor) has only just been closed.
+    void take(Mode mode, bool windowClosing = false) {
         busy = true;
         waitingOnClipboard = false;
         message({});
-        const bool wasVisible = isVisible();
+        // Always get out of the picture first, and wait until the window is really gone.
+        const bool wait = isVisible() || windowClosing;
         hide();
-        // KWin keeps panels visible under a transparent fullscreen window (and leaves our own
-        // windows out of the capture), so the user can start dragging straight away.
-        const bool early = mode == Mode::Region && settings().value("delay", 0).toInt() == 0 &&
-            (Capture::backend() == Capture::Backend::KWin || qEnvironmentVariableIsSet("ELVE_EARLY_OVERLAY"));
-        if (early) {
+        const Capture::Backend b = Capture::backend();
+        const bool kwin = b == Capture::Backend::KWin;
+        const int hideTime = !wait ? 0 : kwin ? (instantClose ? 80 : kwinFadeTime()) : b == Capture::Backend::Portal ? 300 : 90;
+        const int seconds = settings().value("delay", 0).toInt();
+        // KWin keeps panels visible under a transparent fullscreen window, so the user can start
+        // dragging straight away. The overlay paints nothing until the picture has arrived.
+        if (mode == Mode::Region && seconds == 0 && (kwin || qEnvironmentVariableIsSet("ELVE_EARLY_OVERLAY"))) {
             openOverlays({}, {});
             const int serial = ++captureSerial;
-            QTimer::singleShot(wasVisible ? 200 : 60, this, [this, serial] { fillOverlays(serial); });
+            QTimer::singleShot(qMax(60, hideTime), this, [this, serial] { fillOverlays(serial); });
             return;
         }
-        // Give the compositor time to remove our window (KWin fades it out), but no longer.
-        const int hideTime = !wasVisible ? 0 : Capture::backend() == Capture::Backend::KWin ? 200 : 90;
-        const int delay = settings().value("delay", 0).toInt() * 1000 + hideTime;
-        QTimer::singleShot(delay, this, [this, mode] { grab(mode); });
+        QTimer::singleShot(seconds * 1000 + hideTime, this, [this, mode] { grab(mode); });
     }
 
     void grab(Mode mode) {
@@ -429,7 +512,7 @@ private:
             }
             e->hide();
             e->deleteLater();
-            if (a == Editor::NewShot) take(Mode::Region);
+            if (a == Editor::NewShot) take(Mode::Region, true);
             else {
                 present();
                 if (a == Editor::Save) save();

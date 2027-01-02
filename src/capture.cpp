@@ -18,7 +18,8 @@ CaptureResult kwin(Mode mode, bool pointer, bool shadow) {
     if (pipe2(fds, O_CLOEXEC) != 0) return {{}, "Could not create a pipe"};
 
     QVariantMap options{{"include-cursor", pointer}, {"include-decoration", true},
-                        {"include-shadow", shadow}, {"native-resolution", true}};
+                        {"include-shadow", shadow}, {"native-resolution", true},
+                        {"hide-caller-windows", true}};
     const QString method = mode == Mode::ActiveWindow ? "CaptureActiveWindow" : "CaptureWorkspace";
     QDBusMessage msg = QDBusMessage::createMethodCall(
         "org.kde.KWin", "/org/kde/KWin/ScreenShot2", "org.kde.KWin.ScreenShot2", method);
