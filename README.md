@@ -6,7 +6,7 @@ Benefits over Spectacle are:
 -Editing brush is actually smoothing out the path
 -Nicer UI
 </pre>
-Cons would missing languages and video recording (not planned to have video recording) </br>
+Cons would be missing languages and video recording (not planned to have video recording) </br>
 </br>
 **To fix:** <a href='TOFIX.md'>Link</a>
 
