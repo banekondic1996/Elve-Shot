@@ -1,9 +1,8 @@
 # <img src="elve-shot.png" height="48px" width="auto"> **Elve-Shot**
 Screenshot app to replace Spectacle. </br>
-**Fading bug needs to be fixed to be usable (next version)** <br>
 Benefits over Spectacle are:
 <pre>
--2.2x lower ram usage
+-2.2x lower ram usage and no lag
 -Editing brush is actually smoothing out the path
 -Nicer UI
 </pre>
