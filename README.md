@@ -14,6 +14,8 @@ Cons would missing languages and video recording (not planned to have video reco
 <img width="892" height="761" alt="elve-shot-shot" src="https://github.com/user-attachments/assets/ebcea0af-aec7-4440-a9a6-5d33493e7f72" /> </br>
 Reasons to switch:
 <img width="1920" height="1080" alt="specshot" src="https://github.com/user-attachments/assets/a9d2929e-e99d-43eb-b621-a9fd79996d25" />
+<img width="1919" height="654" alt="image" src="https://github.com/user-attachments/assets/f27ac4d7-80ea-4ae5-8050-8702474bf426" />
+
 
 
 
